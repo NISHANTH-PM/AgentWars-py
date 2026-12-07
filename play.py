@@ -80,7 +80,7 @@ class BrowserCompatibleViewer(_LocalViewer):
                     "chosenAction": frame.get("chosenAction"),
                     "legalMoves": frame.get("legalMoves", []),
                 }
-                for frame in self._state["history"]
+                for frame in self._state["frames"]
             ]
             for event in self._state["events"]:
                 event.setdefault("ts", event.get("time", ""))
