@@ -8,3 +8,5 @@ venv/
 *.log
 pyproject.toml
 uv.lock
+.pytest_cache
+.vscode
