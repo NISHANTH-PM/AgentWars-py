@@ -79,7 +79,7 @@ from strategy.opponent import (
 from strategy.survival import ExplorationPolicy as SurvivalPolicy
 from strategy.survival import SurvivalAnalyzer
 
-__all__ = ["MovementEvaluator", "ScoringWeights"]
+__all__ = ["MovementEvaluator", "ScoringWeights", "bomb_danger_at"]
 
 _COMPONENT_NAMES: tuple[str, ...] = (
     "mobility",
@@ -131,6 +131,35 @@ def _require_non_negative_int(value: object, label: str) -> int:
 def _chebyshev_distance(first: Coord, second: Coord) -> int:
     """Return the eight-direction (king-move) distance between two cells."""
     return max(abs(first[0] - second[0]), abs(first[1] - second[1]))
+
+
+def bomb_danger_at(board: BoardState, destination: Coord) -> bool:
+    """Return ``True`` when a move to ``destination`` is caught by the blast.
+
+    An active placed bomb (``board.placed``) detonates in a 3x3 blast centred
+    on its tile when its countdown reaches ``0``. Obstacles do not stop the
+    blast, so the blast zone is purely geometric.
+
+    A destination is only lethal when the agent cannot step out of the blast
+    before detonation: leaving the 3x3 zone takes at most two king moves (two
+    from the centre cell, one from any edge cell). The whole blast radius is
+    therefore *not* treated as permanently blocked; once the countdown leaves
+    enough time to escape, the destination is safe again.
+
+    When the countdown is unknown (``cd is None``) the bomb is treated
+    conservatively as one turn from detonation.
+    """
+    placed = board.placed
+    if placed is None:
+        return False
+    row, col = placed.pos
+    delta_row = abs(destination[0] - row)
+    delta_col = abs(destination[1] - col)
+    if delta_row > 1 or delta_col > 1:
+        return False
+    geo_escape = 2 - max(delta_row, delta_col)
+    remaining = 1 if placed.cd is None else max(0, int(placed.cd))
+    return remaining <= geo_escape
 
 
 def _snapshot_board(
@@ -224,6 +253,10 @@ class _CandidateFacts:
     opponent_visibility: Visibility | None
     opponent_anchor: Coord | None
     opponent_turns_since_seen: int | None
+    bomb_danger: bool = False
+    bomb_position: Coord | None = None
+    bomb_turns_until: int | None = None
+    opponent_territory: int | None = None
 
 
 class MovementEvaluator:
@@ -290,6 +323,7 @@ class MovementEvaluator:
         exploration_safe_alternative_discount: float = 0.5,
         catastrophic_penalty: float = 100.0,
         severe_trap_penalty: float = 50.0,
+        bomb_lethal_penalty: float = 90.0,
     ) -> None:
         if weights is None:
             self.weights = ScoringWeights()
@@ -348,6 +382,9 @@ class MovementEvaluator:
         self.severe_trap_penalty = _require_non_negative_number(
             severe_trap_penalty, "severe_trap_penalty"
         )
+        self.bomb_lethal_penalty = _require_non_negative_number(
+            bomb_lethal_penalty, "bomb_lethal_penalty"
+        )
 
     # ------------------------------------------------------------------
     # Public API
@@ -382,6 +419,9 @@ class MovementEvaluator:
         opponent_snapshot = self._coerce_opponent(opponent)
         if opponent_snapshot is None and self._opponent_model is not None:
             opponent_snapshot = self._opponent_model.observe(snapshot)
+        opponent_territory = self._opponent_territory(
+            analyzer, opponent_snapshot
+        )
         facts: list[_CandidateFacts] = []
         for move in legal_moves:
             future_board = _snapshot_board(
@@ -430,6 +470,14 @@ class MovementEvaluator:
                     opponent_visibility=opponent_visibility,
                     opponent_anchor=opponent_anchor,
                     opponent_turns_since_seen=turns_since_seen,
+                    bomb_danger=bomb_danger_at(snapshot, move.destination),
+                    bomb_position=(
+                        None if snapshot.placed is None else snapshot.placed.pos
+                    ),
+                    bomb_turns_until=(
+                        None if snapshot.placed is None else snapshot.placed.cd
+                    ),
+                    opponent_territory=opponent_territory,
                 )
             )
 
@@ -492,6 +540,27 @@ class MovementEvaluator:
             "opponent must be an OpponentSnapshot, OpponentEstimate, or None, "
             f"got {opponent!r}"
         )
+
+    def _opponent_territory(
+        self,
+        analyzer: BoardAnalyzer,
+        opponent_snapshot: OpponentSnapshot | None,
+    ) -> int | None:
+        """Conservative reachable territory from a *visible* opponent.
+
+        Returns ``None`` when the opponent is stale or unknown: no exact
+        position is invented from fog-of-war, so territory competition is not
+        scored in that case. Computed once per call and shared by all
+        candidates.
+        """
+        if opponent_snapshot is None:
+            return None
+        position = opponent_snapshot.position
+        if position is None:
+            return None
+        return TerritoryAnalyzer(analyzer).evaluate_bounds(
+            position
+        ).lower_bound_area
 
     def _opponent_reading(
         self,
@@ -605,6 +674,9 @@ class MovementEvaluator:
         ):
             final_score -= self.severe_trap_penalty
 
+        if fact.bomb_danger:
+            final_score -= self.bomb_lethal_penalty
+
         final_score = float(final_score)
         if not math.isfinite(final_score):
             raise ValueError(
@@ -651,10 +723,23 @@ class MovementEvaluator:
         distance: int,
         fact: _CandidateFacts,
     ) -> float:
-        """Return an opponent penalty in ``[-1, 0]`` (closer is worse)."""
+        """Return an opponent penalty in ``[-1, 0]`` (closer is worse).
+
+        Combines a proximity penalty with a territory-competition term. The
+        competition term is only available when the opponent's reachable
+        territory was measured (a currently visible opponent); it favours moves
+        that secure more guaranteed territory than the opponent can reach. The
+        result is clamped to ``[-1, 0]`` so proximity is never blindly
+        rewarded, only offset.
+        """
         max_distance = max(1, fact.board_size - 1)
         proximity = 1.0 - min(distance, max_distance) / max_distance
-        return -proximity
+        value = -proximity
+        if fact.opponent_territory is not None:
+            board_area = max(1, fact.board_size * fact.board_size)
+            own = fact.territory.lower_bound_area
+            value += (own - fact.opponent_territory) / board_area
+        return max(-1.0, min(0.0, value))
 
     def _exploration_component(
         self,
@@ -718,6 +803,12 @@ class MovementEvaluator:
             flags.add(RiskIndicator.OPPONENT_UNCERTAIN)
             warnings.append("opponent position is stale; distance unavailable")
 
+        if fact.bomb_danger:
+            flags.add(RiskIndicator.BOMB_DANGER)
+            warnings.append(
+                "destination is inside an active bomb blast at detonation"
+            )
+
         return frozenset(flags), tuple(warnings)
 
     def _metadata(
@@ -746,4 +837,10 @@ class MovementEvaluator:
             metadata["opponent_turns_since_seen"] = (
                 fact.opponent_turns_since_seen
             )
+        if fact.bomb_position is not None:
+            metadata["bomb_position"] = fact.bomb_position
+            metadata["bomb_turns_until"] = fact.bomb_turns_until
+        metadata["bomb_danger"] = fact.bomb_danger
+        if fact.opponent_territory is not None:
+            metadata["opponent_reachable_territory"] = fact.opponent_territory
         return metadata

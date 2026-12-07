@@ -30,6 +30,7 @@ import logging
 from typing import Any
 
 from client import (
+    DIR_DELTAS,
     Action,
     BoardState,
     EndInfo,
@@ -41,6 +42,7 @@ from client import (
 )
 from core.decision_types import DecisionKind, DecisionResult
 from strategy.agent import Agent
+from strategy.movement import bomb_danger_at
 
 logger = logging.getLogger(__name__)
 
@@ -71,16 +73,55 @@ def _action_from_decision(result: DecisionResult) -> Action:
     return move(direction)
 
 
-def _fallback_action(board: BoardState) -> Action:
-    """Return a safe best-effort action when a decision cannot be produced.
+def _onward_mobility(board: BoardState, destination: tuple[int, int]) -> int:
+    """Count legal onward moves from ``destination`` with the origin as trail.
 
-    Prefers the first legal movement (in canonical direction order) and falls
-    back to a deterministic ``move("N")`` when no legal move exists.
+    This is a lightweight, side-effect-free mobility estimate used only by the
+    fallback path; it mirrors the movement rules without mutating the board.
+    """
+    origin = board.pos
+    count = 0
+    for delta_row, delta_col in DIR_DELTAS.values():
+        row = destination[0] + delta_row
+        col = destination[1] + delta_col
+        if not board.in_bounds(row, col):
+            continue
+        cell = (row, col)
+        if cell == origin or cell in board.obstacles or cell in board.trails:
+            continue
+        if board.opp is not None and cell == board.opp:
+            continue
+        count += 1
+    return count
+
+
+def _fallback_action(board: BoardState) -> Action:
+    """Return the safest best-effort action when a decision cannot be produced.
+
+    Among the legal moves it prefers one that is not caught by an active bomb
+    blast at detonation and that leaves the most onward mobility, breaking ties
+    by canonical direction order so the choice is deterministic. It never
+    fabricates a move: when no legal move exists it returns a deterministic
+    ``move("N")`` per the established fallback contract.
     """
     legal = board.legal_moves()
-    if legal:
-        return move(legal[0])
-    return move("N")
+    if not legal:
+        return move("N")
+
+    order = {direction: index for index, direction in enumerate(legal)}
+    best_direction = legal[0]
+    best_key: tuple[int, int, int] | None = None
+    for direction in legal:
+        destination = board.simulate_move(direction)
+        if destination is None:
+            continue
+        danger = 1 if bomb_danger_at(board, destination) else 0
+        mobility = _onward_mobility(board, destination)
+        key = (danger, -mobility, order[direction])
+        if best_key is None or key < best_key:
+            best_key = key
+            best_direction = direction
+    return move(best_direction)
 
 
 def setup_match(
