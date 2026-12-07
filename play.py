@@ -26,11 +26,12 @@ Available Actions (returned by `on_turn`):
 
 from __future__ import annotations
 
-import random
+import logging
 from typing import Any
 
 from client import (
     Action,
+    BoardState,
     EndInfo,
     StartInfo,
     TurnState,
@@ -38,6 +39,10 @@ from client import (
     place_bomb,
     run_agent,
 )
+from core.decision_types import DecisionKind, DecisionResult
+from strategy.agent import Agent
+
+logger = logging.getLogger(__name__)
 
 # Persistent state shared across all matches in a session.
 tournament_state: dict[str, Any] = {
@@ -48,6 +53,36 @@ tournament_state: dict[str, Any] = {
 }
 
 
+def _action_from_decision(result: DecisionResult) -> Action:
+    """Convert a transport-independent decision into a client action.
+
+    All protocol conversion lives at this runtime boundary; the strategy layer
+    never constructs wire actions.
+    """
+    decision = result.selected_action
+    if decision.kind is DecisionKind.BOMB:
+        countdown = decision.countdown
+        if countdown is None:
+            raise ValueError("BOMB decision is missing a countdown")
+        return place_bomb(countdown)
+    direction = decision.direction
+    if direction is None:
+        raise ValueError("MOVE decision is missing a direction")
+    return move(direction)
+
+
+def _fallback_action(board: BoardState) -> Action:
+    """Return a safe best-effort action when a decision cannot be produced.
+
+    Prefers the first legal movement (in canonical direction order) and falls
+    back to a deterministic ``move("N")`` when no legal move exists.
+    """
+    legal = board.legal_moves()
+    if legal:
+        return move(legal[0])
+    return move("N")
+
+
 def setup_match(
     start: StartInfo,
     tournament_state: dict[str, Any],
@@ -56,7 +91,7 @@ def setup_match(
     return {
         "match_id": start.match_id,
         "you": start.you,
-        "rng": random.Random(),
+        "agent": Agent(),
     }
 
 
@@ -66,18 +101,16 @@ def on_turn(
     tournament_state: dict[str, Any],
 ) -> Action:
     """Called each turn. Return `move(direction)` or `place_bomb(countdown)`."""
-    legal = state.board.legal_moves()
-    if not legal:
-        return move("N")
-
-    """ Example bomb usage:
-    if state.has_bomb:
-        return place_bomb(3)
-    """
-    _ = place_bomb
-
-    chosen = match_state["rng"].choice(legal)
-    return move(chosen)  # type: ignore[arg-type]
+    agent = match_state.get("agent")
+    if agent is not None:
+        try:
+            return _action_from_decision(agent.decide(state.board))
+        except Exception:
+            logger.exception(
+                "Agent decision failed on turn %s; using fallback move",
+                getattr(state, "t", None),
+            )
+    return _fallback_action(state.board)
 
 
 def on_match_end(
@@ -86,6 +119,9 @@ def on_match_end(
     tournament_state: dict[str, Any],
 ) -> None:
     """Called when a match finishes. Update `tournament_state` across matches."""
+    agent = match_state.get("agent")
+    if agent is not None:
+        agent.reset()
     tournament_state["matches"] += 1
     if end.is_draw:
         tournament_state["draws"] += 1
