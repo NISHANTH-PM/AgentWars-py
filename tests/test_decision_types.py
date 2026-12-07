@@ -21,6 +21,7 @@ from core.decision_types import (
     ScoreBreakdown,
     normalize_exploration_policy,
 )
+from strategy.decision import DecisionEngine
 from strategy.survival import ExplorationPolicy as SurvivalPolicy
 
 
@@ -443,8 +444,71 @@ class DecisionResultTests(unittest.TestCase):
                 selected_action=DecisionAction(
                     kind=DecisionKind.MOVE, direction="S"
                 ),
+                ranked_candidates=(evaluation,),
                 selected_candidate=evaluation,
             )
+
+    def test_move_selected_candidate_must_be_first(self) -> None:
+        selected = make_evaluation(make_candidate("N"), final_score=5.0)
+        other = make_evaluation(make_candidate("E"), final_score=1.0)
+
+        result = DecisionResult(
+            selected_action=DecisionAction(
+                kind=DecisionKind.MOVE, direction="N"
+            ),
+            ranked_candidates=[selected, other],  # type: ignore[arg-type]
+            selected_candidate=selected,
+        )
+
+        self.assertEqual(result.ranked_candidates, (selected, other))
+        self.assertEqual(result.selected_candidate, result.ranked_candidates[0])
+
+    def test_move_selected_candidate_absent_from_ranked_rejected(self) -> None:
+        selected = make_evaluation(make_candidate("N"))
+        other = make_evaluation(make_candidate("E"))
+
+        with self.assertRaises(ValueError):
+            DecisionResult(
+                selected_action=DecisionAction(
+                    kind=DecisionKind.MOVE, direction="N"
+                ),
+                ranked_candidates=[other],  # type: ignore[arg-type]
+                selected_candidate=selected,
+            )
+
+    def test_move_selected_candidate_not_first_rejected(self) -> None:
+        selected = make_evaluation(make_candidate("N"))
+        first = make_evaluation(make_candidate("E"))
+
+        with self.assertRaises(ValueError):
+            DecisionResult(
+                selected_action=DecisionAction(
+                    kind=DecisionKind.MOVE, direction="N"
+                ),
+                ranked_candidates=[first, selected],  # type: ignore[arg-type]
+                selected_candidate=selected,
+            )
+
+    def test_move_with_empty_ranked_candidates_rejected(self) -> None:
+        evaluation = make_evaluation(make_candidate("N"))
+
+        with self.assertRaises(ValueError):
+            DecisionResult(
+                selected_action=DecisionAction(
+                    kind=DecisionKind.MOVE, direction="N"
+                ),
+                ranked_candidates=(),
+                selected_candidate=evaluation,
+            )
+
+    def test_decision_engine_result_satisfies_move_invariants(self) -> None:
+        best = make_evaluation(make_candidate("NE"), final_score=4.0)
+        other = make_evaluation(make_candidate("N"), final_score=1.0)
+
+        result = DecisionEngine().decide([other, best])
+
+        self.assertIsNotNone(result.selected_candidate)
+        self.assertEqual(result.selected_candidate, result.ranked_candidates[0])
 
     def test_bomb_without_candidate_is_valid(self) -> None:
         result = DecisionResult(
@@ -457,6 +521,20 @@ class DecisionResultTests(unittest.TestCase):
         self.assertIsNone(result.selected_candidate)
         self.assertIsNone(result.selected_move)
         self.assertEqual(result.ranked_candidates, ())
+
+    def test_bomb_with_ranked_candidates_remains_valid(self) -> None:
+        evaluation = make_evaluation(make_candidate("N"))
+
+        result = DecisionResult(
+            selected_action=DecisionAction(
+                kind=DecisionKind.BOMB, countdown=3
+            ),
+            ranked_candidates=[evaluation],  # type: ignore[arg-type]
+        )
+
+        self.assertTrue(result.selected_action.is_bomb)
+        self.assertIsNone(result.selected_candidate)
+        self.assertEqual(result.ranked_candidates, (evaluation,))
 
     def test_invalid_ranked_item_rejected(self) -> None:
         with self.assertRaises(ValueError):

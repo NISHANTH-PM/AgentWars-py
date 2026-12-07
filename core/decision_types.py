@@ -605,7 +605,9 @@ class DecisionResult:
             order (most preferred first). The engine owns tie-breaking; this
             module never re-sorts.
         selected_candidate: Evaluation backing ``selected_action`` when the
-            action is a move, or ``None`` when no candidate applies.
+            action is a move, or ``None`` when no candidate applies. For a
+            :attr:`DecisionKind.MOVE` action it must be present and structurally
+            equal to ``ranked_candidates[0]``.
         reasoning: Optional human-readable explanation.
         metadata: Optional structured decision metadata; stored read-only.
     """
@@ -651,6 +653,15 @@ class DecisionResult:
             if self.selected_candidate is None:
                 raise ValueError(
                     "A MOVE decision requires a selected candidate evaluation"
+                )
+            if not ranked:
+                raise ValueError(
+                    "A MOVE decision requires at least one ranked candidate"
+                )
+            if self.selected_candidate != ranked[0]:
+                raise ValueError(
+                    "A MOVE decision requires selected_candidate to equal "
+                    "ranked_candidates[0]"
                 )
             selected_direction = self.selected_candidate.candidate.direction
             if selected_direction != self.selected_action.direction:
