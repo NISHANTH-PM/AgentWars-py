@@ -43,7 +43,8 @@ from client import (
     place_bomb,
     run_agent,
 )
-from client.viewer import LocalViewer
+from client.viewer import LocalViewer as _LocalViewer
+import client.runner as client_runner
 from core.decision_types import DecisionKind, DecisionResult
 from strategy.agent import Agent
 from strategy.movement import bomb_danger_at
@@ -60,6 +61,70 @@ tournament_state: dict[str, Any] = {
 
 # Default time (seconds) the local viewer is kept alive after a match ends.
 DEFAULT_VIEWER_HOLD_SECONDS = 300
+
+
+class BrowserCompatibleViewer(_LocalViewer):
+    """Expose browser-facing aliases without removing the Python viewer schema."""
+
+    def __init__(self, port: int = 3000) -> None:
+        self._browser_end_info: dict[str, Any] | None = None
+        super().__init__(port=port)
+        self._sync_browser_schema()
+
+    def _sync_browser_schema(self) -> None:
+        with self._lock:
+            self._state["frames"] = [
+                {
+                    **frame,
+                    "knownTrails": frame.get("knownTrails", frame.get("trails", [])),
+                    "chosenAction": frame.get("chosenAction"),
+                    "legalMoves": frame.get("legalMoves", []),
+                }
+                for frame in self._state["history"]
+            ]
+            for event in self._state["events"]:
+                event.setdefault("ts", event.get("time", ""))
+                event.setdefault("type", "INFO")
+                event.setdefault("message", event.get("msg", ""))
+            self._state["endInfo"] = self._browser_end_info
+            self._broadcast_locked()
+
+    def log_event(self, message: str) -> None:
+        super().log_event(message)
+        self._sync_browser_schema()
+
+    def on_match_start(self, start: StartInfo, board: BoardState, mode: str) -> None:
+        self._browser_end_info = None
+        super().on_match_start(start, board, mode)
+        self._sync_browser_schema()
+
+    def on_turn(self, state: TurnState) -> None:
+        super().on_turn(state)
+        self._sync_browser_schema()
+
+    def on_match_end(
+        self,
+        winner: str | None,
+        reason: str,
+        turn: int,
+        final_board: dict[str, Any] | None = None,
+    ) -> None:
+        super().on_match_end(winner, reason, turn, final_board=final_board)
+        with self._lock:
+            you = self._state["you"]
+            self._browser_end_info = {
+                "winner": winner,
+                "won": winner is not None and winner == you,
+                "draw": winner is None,
+                "reason": reason,
+                "t": turn,
+                "result": self._state["result"],
+                "finalBoard": self._state["finalBoard"],
+            }
+        self._sync_browser_schema()
+
+
+LocalViewer = BrowserCompatibleViewer
 
 
 def _action_from_decision(result: DecisionResult) -> Action:
@@ -258,6 +323,15 @@ def _replay_after_match(
     _retain_viewer(viewer, _viewer_hold_seconds())
 
 
+def _run_agent_with_browser_compatible_viewer(*args: Any, **kwargs: Any) -> None:
+    original_viewer_class = client_runner.LocalViewer
+    client_runner.LocalViewer = BrowserCompatibleViewer
+    try:
+        run_agent(*args, **kwargs)
+    finally:
+        client_runner.LocalViewer = original_viewer_class
+
+
 def setup_match(
     start: StartInfo,
     tournament_state: dict[str, Any],
@@ -326,7 +400,7 @@ def on_match_end(
 if __name__ == "__main__":
     config = AgentConfig.from_env()
     try:
-        run_agent(
+        _run_agent_with_browser_compatible_viewer(
             setup_match,
             on_turn,
             on_match_end,

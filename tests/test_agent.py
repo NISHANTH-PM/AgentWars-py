@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import unittest
+from unittest import mock
 
 import play
 from client import Action, BoardState, TurnState
@@ -16,6 +17,8 @@ from strategy.agent import Agent
 from strategy.decision import NoEligibleCandidateError
 from strategy.movement import ScoringWeights
 from strategy.opponent import Visibility
+from strategy.search import NodeBudget, choose_move
+from strategy.simulation import SimState
 
 
 def all_cells() -> set[tuple[int, int]]:
@@ -242,6 +245,103 @@ class RuntimeFallbackTests(unittest.TestCase):
         self.assertEqual(first, second)
         self.assertEqual(first.kind, "MOVE")
         self.assertEqual(first.dir, "N")
+
+
+class AgentAdversarialIntegrationTests(unittest.TestCase):
+    """Phase 4 adversarial search is used only under reliable, bounded inputs."""
+
+    def test_search_path_used_when_opponent_visible(self) -> None:
+        board = make_board(
+            pos=(4, 4),
+            opp=(8, 8),
+            opp_last_seen=(8, 8),
+            visited=all_cells(),
+        )
+
+        result = Agent().decide(board)
+
+        self.assertEqual(result.metadata.get("search"), "adversarial")
+        self.assertIs(result.selected_action.kind, DecisionKind.MOVE)
+        self.assertEqual(result.selected_candidate, result.ranked_candidates[0])
+
+        expected = choose_move(
+            SimState(
+                me=(4, 4),
+                opp=(8, 8),
+                trails=frozenset(),
+                obstacles=frozenset(),
+                size=9,
+            ),
+            depth=2,
+            budget=NodeBudget(5000),
+        )
+        self.assertEqual(result.selected_action.direction, expected)
+        self.assertIn(result.selected_action.direction, board.legal_moves())
+
+    def test_fallback_when_search_raises(self) -> None:
+        board = make_board(
+            pos=(4, 4),
+            opp=(8, 8),
+            opp_last_seen=(8, 8),
+            visited=all_cells(),
+        )
+
+        with mock.patch(
+            "strategy.agent.choose_move", side_effect=RuntimeError("boom")
+        ):
+            result = Agent().decide(board)
+
+        self.assertNotEqual(result.metadata.get("search"), "adversarial")
+        self.assertIs(result.selected_action.kind, DecisionKind.MOVE)
+        self.assertIn(result.selected_action.direction, board.legal_moves())
+
+    def test_fallback_when_opponent_unknown(self) -> None:
+        board = make_board(pos=(4, 4), visited=all_cells())
+
+        result = Agent().decide(board)
+
+        self.assertNotEqual(result.metadata.get("search"), "adversarial")
+        self.assertIn(result.selected_action.direction, board.legal_moves())
+
+    def test_fallback_when_opponent_stale(self) -> None:
+        # A remembered but no-longer-visible opponent must not be searched.
+        board = make_board(
+            pos=(4, 4),
+            opp=None,
+            opp_last_seen=(0, 0),
+            visited=all_cells(),
+        )
+
+        result = Agent().decide(board)
+
+        self.assertNotEqual(result.metadata.get("search"), "adversarial")
+        self.assertIn(result.selected_action.direction, board.legal_moves())
+
+    def test_fallback_when_budget_exhausted(self) -> None:
+        board = make_board(
+            pos=(4, 4),
+            opp=(8, 8),
+            opp_last_seen=(8, 8),
+            visited=all_cells(),
+        )
+
+        result = Agent(search_node_budget=1).decide(board)
+
+        self.assertNotEqual(result.metadata.get("search"), "adversarial")
+        self.assertIs(result.selected_action.kind, DecisionKind.MOVE)
+        self.assertIn(result.selected_action.direction, board.legal_moves())
+
+    def test_search_disabled_matches_evaluator_path(self) -> None:
+        board = make_board(
+            pos=(4, 4),
+            opp=(8, 8),
+            opp_last_seen=(8, 8),
+            visited=all_cells(),
+        )
+
+        result = Agent(search=False).decide(board)
+
+        self.assertNotIn("search", result.metadata)
 
 
 if __name__ == "__main__":
